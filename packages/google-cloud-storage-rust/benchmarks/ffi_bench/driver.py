@@ -96,6 +96,14 @@ def build_matrix(cfg: Config) -> List[Cell]:
     ]
 
 
+def build_schedule(cfg: Config, matrix: Sequence[Cell]) -> List[Tuple[Cell, int]]:
+    """Return ``(cell, run_index)`` in execution order, following ``cfg.order``."""
+    indexes = range(1, cfg.runs + 1)
+    if cfg.order == "pass":
+        return [(cell, run_index) for run_index in indexes for cell in matrix]
+    return [(cell, run_index) for cell in matrix for run_index in indexes]
+
+
 def workload_params(cfg: Config, cell: Cell) -> Dict[str, Any]:
     """Return the parameters a worker needs for ``cell``."""
     if cell.workload == "wl1":
@@ -521,24 +529,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"session {session}: results in {output_dir}")
     failures = 0
-    for cell in matrix:
-        for run_index in range(1, cfg.runs + 1):
-            # Flip the order on every run so neither client always goes first.
-            order = list(cfg.clients) if run_index % 2 else list(reversed(cfg.clients))
-            for client in order:
-                if (cell.label, client, run_index) in done:
-                    continue
-                record = run_once(cfg, cell, client, run_index, session, output_dir)
-                with open(runs_path, "a") as handle:
-                    handle.write(json.dumps(record) + "\n")
-                print(_one_line(record), flush=True)
-                if record["status"] != "ok":
-                    failures += 1
-                cooldown = (
-                    cfg.scale_cooldown_s if cell.workload in DURATION_WORKLOADS else cfg.cooldown_s
-                )
-                if cooldown > 0:
-                    time.sleep(cooldown)
+    for cell, run_index in build_schedule(cfg, matrix):
+        # Flip the order on every run so neither client always goes first.
+        order = list(cfg.clients) if run_index % 2 else list(reversed(cfg.clients))
+        for client in order:
+            if (cell.label, client, run_index) in done:
+                continue
+            record = run_once(cfg, cell, client, run_index, session, output_dir)
+            with open(runs_path, "a") as handle:
+                handle.write(json.dumps(record) + "\n")
+            print(_one_line(record), flush=True)
+            if record["status"] != "ok":
+                failures += 1
+            cooldown = (
+                cfg.scale_cooldown_s if cell.workload in DURATION_WORKLOADS else cfg.cooldown_s
+            )
+            if cooldown > 0:
+                time.sleep(cooldown)
 
     report.write_summaries(load_records(runs_path), output_dir)
     print(f"summaries written to {output_dir}; {failures} runs not ok")

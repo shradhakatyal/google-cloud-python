@@ -88,6 +88,10 @@ class Config:
     workloads: List[str] = dataclasses.field(default_factory=lambda: list(WORKLOADS))
     # Cell labels or glob patterns to leave out, such as ``wl[1-5]-grpc-regional``.
     skip_cells: List[str] = dataclasses.field(default_factory=list)
+    # "cell": finish all runs of a cell before the next cell.
+    # "pass": run every cell once, then start the next run index. A pass gives
+    # an early result for every cell.
+    order: str = "cell"
     cooldown_s: float = 5.0
     scale_cooldown_s: float = 120.0
     seed: int = 20261130
@@ -144,6 +148,8 @@ class Config:
             raise ValueError(f"unknown workloads: {unknown}")
         if self.runs < 1:
             raise ValueError("runs must be >= 1")
+        if self.order not in ("cell", "pass"):
+            raise ValueError(f"order must be 'cell' or 'pass', got {self.order!r}")
         if self.workers < 1:
             raise ValueError("workers must be >= 1")
         if self.duration_s <= 0 or self.warmup_s < 0:
@@ -212,6 +218,7 @@ _FIELDS = [
     ("clients", "list", "Comma-separated clients: native,ffi."),
     ("workloads", "list", "Comma-separated workloads: wl1..wl7."),
     ("skip_cells", "list", "Comma-separated cell labels or glob patterns to skip."),
+    ("order", "str", "Run order: cell (all runs of a cell first) or pass (all cells per run index)."),
     ("cooldown_s", "float", "Pause after a short run, in seconds."),
     ("scale_cooldown_s", "float", "Pause after a WL5 or WL6 run, in seconds."),
     ("seed", "int", "Seed for random offsets, shared by both clients."),

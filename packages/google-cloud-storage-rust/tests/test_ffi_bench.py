@@ -249,6 +249,28 @@ def test_dry_run_reports_skipped_cells(capsys):
     assert "skipped by --skip-cells" in out
 
 
+def test_schedule_order_cell_and_pass():
+    cfg = _cfg(workloads=["wl1"], runs=2)
+    matrix = driver.build_matrix(cfg)
+    by_cell = [(cell.label, index) for cell, index in driver.build_schedule(cfg, matrix)]
+    assert by_cell == [
+        ("wl1-grpc-regional", 1),
+        ("wl1-grpc-regional", 2),
+        ("wl1-grpc-zonal", 1),
+        ("wl1-grpc-zonal", 2),
+    ]
+    cfg.order = "pass"
+    by_pass = [(cell.label, index) for cell, index in driver.build_schedule(cfg, matrix)]
+    assert by_pass == [
+        ("wl1-grpc-regional", 1),
+        ("wl1-grpc-zonal", 1),
+        ("wl1-grpc-regional", 2),
+        ("wl1-grpc-zonal", 2),
+    ]
+    with pytest.raises(ValueError, match="order"):
+        _cfg(order="random").validate()
+
+
 def test_requested_connections():
     cfg = _cfg()
     grpc = driver.Cell("wl5", "grpc", "zonal")

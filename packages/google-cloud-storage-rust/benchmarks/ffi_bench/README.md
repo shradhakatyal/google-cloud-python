@@ -74,6 +74,10 @@ cd benchmarks
 # This one skips the five gRPC read cells on the Standard Regional bucket.
 ../.venv/bin/python -m ffi_bench.driver --skip-cells 'wl[1-5]-grpc-regional'
 
+# Run every cell once before starting the next run index. The first pass
+# gives an early result for every cell, so a bad setup shows up quickly.
+../.venv/bin/python -m ffi_bench.driver --session full-01 --order pass
+
 # Continue a session after an interruption.
 ../.venv/bin/python -m ffi_bench.driver --session full-01 --resume
 
