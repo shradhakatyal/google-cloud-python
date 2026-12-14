@@ -75,6 +75,60 @@ class ObjectMetadata:
         )
 
 
+@dataclass(frozen=True)
+class BucketMetadata:
+    """Lightweight bucket metadata returned by ``list_buckets``."""
+
+    name: str
+    bucket_id: str
+    project: str = ""
+    location: str = ""
+    location_type: str = ""
+    storage_class: str = ""
+    metageneration: int = 0
+    etag: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> BucketMetadata:
+        """Construct a :class:`BucketMetadata` from a Rust PyO3 dictionary."""
+        return cls(
+            name=data.get("name", ""),
+            bucket_id=data.get("bucket_id", ""),
+            project=data.get("project", ""),
+            location=data.get("location", ""),
+            location_type=data.get("location_type", ""),
+            storage_class=data.get("storage_class", ""),
+            metageneration=int(data.get("metageneration", 0)),
+            etag=data.get("etag", ""),
+        )
+
+    @classmethod
+    def from_proto(cls, proto_bucket: Any) -> BucketMetadata:
+        """Construct a :class:`BucketMetadata` from a ``_storage_v2.Bucket`` protobuf."""
+        return cls(
+            name=proto_bucket.name,
+            bucket_id=proto_bucket.bucket_id,
+            project=proto_bucket.project,
+            location=proto_bucket.location,
+            location_type=proto_bucket.location_type,
+            storage_class=proto_bucket.storage_class,
+            metageneration=proto_bucket.metageneration,
+            etag=proto_bucket.etag,
+        )
+
+
+def rust_client_config() -> Dict[str, Any]:
+    """Return the configuration the Rust backend is running with in this process.
+
+    The Rust clients and the Tokio runtime are process-wide and created once.
+    The first call fixes the endpoint and the gRPC subchannel count, so this
+    function reports the effective values rather than the requested ones.
+    """
+    from google.cloud.storage_rust import _rust_core
+
+    return dict(_rust_core.client_config())
+
+
 class _SimulatedBidiReadCall:
     """Simulated gRPC-asyncio BidiReadObject call exercising the full Python AsyncBidiRpc + GAPIC + proto-plus path."""
 
@@ -346,6 +400,11 @@ class AsyncGrpcClient:
         attempt_direct_path: Whether to attempt DirectPath for gRPC connections.
         backend: Execution backend, either ``"rust"`` (PyO3 + Tokio) or ``"python"`` (pure Python GAPIC).
         subchannel_count: Optional gRPC subchannel count for the Rust backend.
+        stream_count: Optional number of ``BidiReadObject`` streams the Rust
+            backend opens per downloader. When set, ``subchannel_count`` is
+            passed to the Rust client unchanged, so the connection count is
+            exact. When unset, the original behaviour applies: the downloader
+            opens ``subchannel_count`` streams on at least 8 subchannels.
         simulated_payload: Optional byte payload for local Rapid workload benchmarking without network I/O.
     """
 
@@ -359,6 +418,7 @@ class AsyncGrpcClient:
         backend: BackendType = "rust",
         subchannel_count: Optional[int] = None,
         simulated_payload: Optional[bytes] = None,
+        stream_count: Optional[int] = None,
     ) -> None:
         if backend not in ("rust", "python"):
             raise ValueError(f"Unsupported backend {backend!r}; expected 'rust' or 'python'.")
@@ -366,6 +426,7 @@ class AsyncGrpcClient:
         self.backend: BackendType = backend
         self.attempt_direct_path = attempt_direct_path
         self.subchannel_count = subchannel_count
+        self.stream_count = stream_count
         self.client_options = client_options
         self.endpoint: Optional[str] = (
             getattr(client_options, "api_endpoint", None) if client_options else None
@@ -476,6 +537,73 @@ class AsyncGrpcClient:
             prefixes.extend(page.prefixes)
         return objects, prefixes
 
+    async def list_buckets(
+        self,
+        project: str,
+        *,
+        prefix: str = "",
+        max_results: Optional[int] = None,
+        simulated_count: Optional[int] = None,
+    ) -> List[BucketMetadata]:
+        """List buckets in ``project`` using either the Rust or Python gRPC backend.
+
+        Args:
+            project: Project ID or number, with or without the ``projects/`` prefix.
+            prefix: Filter results to buckets whose names begin with this prefix.
+            max_results: Optional maximum number of buckets to return. It is
+                also used as the page size (up to 1000).
+            simulated_count: Optional bucket count for local serialization
+                benchmarks. No network call is made when it is set.
+
+        Returns:
+            A list of :class:`BucketMetadata`.
+        """
+        if self.backend == "rust":
+            from google.cloud.storage_rust import _rust_core
+
+            raw = await _rust_core.list_buckets_async(
+                project,
+                prefix=prefix,
+                max_results=max_results,
+                endpoint=self.endpoint,
+                simulated_count=simulated_count,
+            )
+            return [BucketMetadata.from_dict(item) for item in raw]
+
+        parent = project if project.startswith("projects/") else f"projects/{project}"
+
+        if simulated_count is not None or self._simulated_grpc_client is not None:
+            count = simulated_count if simulated_count is not None else (max_results or 100)
+            if max_results is not None:
+                count = min(count, max_results)
+            return [
+                BucketMetadata(
+                    name=f"projects/_/buckets/{prefix}bucket-{i:06d}",
+                    bucket_id=f"{prefix}bucket-{i:06d}",
+                    project=parent,
+                    location="US-CENTRAL1",
+                    location_type="region",
+                    storage_class="STANDARD",
+                    metageneration=1,
+                    etag=f"etag-{i:06d}",
+                )
+                for i in range(count)
+            ]
+
+        request = storage_v2.ListBucketsRequest(
+            parent=parent,
+            prefix=prefix,
+            page_size=min(max_results, 1000) if max_results else 1000,
+        )
+        buckets: List[BucketMetadata] = []
+        pager = await self.grpc_client.list_buckets(request=request)
+        async for page in pager.pages:
+            for bucket in page.buckets:
+                buckets.append(BucketMetadata.from_proto(bucket))
+                if max_results and len(buckets) >= max_results:
+                    return buckets
+        return buckets
+
     async def json_read_ranges(
         self,
         bucket_name: str,
@@ -496,6 +624,7 @@ class AsyncGrpcClient:
                     object_name,
                     list(ranges),
                     endpoint=self.endpoint,
+                    subchannel_count=self.subchannel_count,
                 )
             )
 
@@ -542,6 +671,7 @@ class AsyncGrpcClient:
                 object_name,
                 data,
                 endpoint=self.endpoint,
+                subchannel_count=self.subchannel_count,
             )
             return ObjectMetadata.from_dict(raw)
 

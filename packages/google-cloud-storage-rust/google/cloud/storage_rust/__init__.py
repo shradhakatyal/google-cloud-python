@@ -15,7 +15,7 @@
 """Google Cloud Storage client with selectable Rust (PyO3) and Python backends.
 
 Provides drop-in compatible classes for Rapid / Zonal and Standard GCS workloads:
-- :class:`AsyncGrpcClient` (with ``list_objects`` / ``list_blobs``)
+- :class:`AsyncGrpcClient` (with ``list_objects`` / ``list_buckets``)
 - :class:`AsyncMultiRangeDownloader` (``BidiReadObject``)
 - :class:`AsyncAppendableObjectWriter` (``BidiWriteObject``)
 """
@@ -25,7 +25,9 @@ from google.cloud.storage_rust.async_appendable_object_writer import (
 )
 from google.cloud.storage_rust.async_grpc_client import (
     AsyncGrpcClient,
+    BucketMetadata,
     ObjectMetadata,
+    rust_client_config,
 )
 from google.cloud.storage_rust.async_multi_range_downloader import (
     AsyncMultiRangeDownloader,
@@ -37,7 +39,9 @@ __all__ = [
     "AsyncAppendableObjectWriter",
     "AsyncGrpcClient",
     "AsyncMultiRangeDownloader",
+    "BucketMetadata",
     "ObjectMetadata",
+    "rust_client_config",
     "__version__",
 ]
 
