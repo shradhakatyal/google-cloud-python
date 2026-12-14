@@ -46,6 +46,16 @@ METRICS = [
     ("ops_per_s", "Throughput (ops/s)", lambda r: r.get("ops_per_s")),
     ("cpu_s", "Process CPU (s)", lambda r: r.get("cpu_s")),
     ("cpu_pct_of_host", "Process CPU (% of host)", lambda r: r.get("cpu_pct_of_host")),
+    (
+        "host_cpu_utilization_pct",
+        "Host CPU utilization (%)",
+        lambda r: (r.get("host") or {}).get("cpu_utilization_pct"),
+    ),
+    (
+        "host_memory_used_pct_peak",
+        "Host peak memory used (%)",
+        lambda r: (r.get("host") or {}).get("memory_used_pct_peak"),
+    ),
     ("peak_rss_mib", "Peak RSS (MiB)", lambda r: _mib(r.get("peak_rss_bytes"))),
     (
         "connections_observed",
@@ -78,6 +88,8 @@ RUN_COLUMNS = [
     "ops_per_s",
     "cpu_s",
     "cpu_pct_of_host",
+    "host_cpu_utilization_pct",
+    "host_memory_used_pct_peak",
     "peak_rss_mib",
     "connections_requested",
     "connections_observed",

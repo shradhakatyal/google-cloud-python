@@ -161,12 +161,20 @@ async def check_fixtures(cfg: Config) -> Dict[str, Any]:
     for bucket_type, name, size in fixture_plan(cfg):
         if existing[bucket_type].get(name) != size:
             missing.append((bucket_type, name, size))
-    buckets = await count_buckets(client, cfg.project, cfg.list_items)
+    # Counting buckets needs storage.buckets.list on the project. Without it the
+    # count is unknown; only the ListBuckets cell depends on it.
+    buckets: Optional[int] = None
+    bucket_error: Optional[str] = None
+    try:
+        buckets = await count_buckets(client, cfg.project, cfg.list_items)
+    except Exception as exc:  # noqa: BLE001 - reported to the caller
+        bucket_error = repr(exc)[:300]
     return {
         "planned": len(fixture_plan(cfg)),
         "missing": missing,
         "project_buckets": buckets,
-        "list_buckets_ready": buckets >= cfg.list_items,
+        "list_buckets_ready": None if buckets is None else buckets >= cfg.list_items,
+        "list_buckets_error": bucket_error,
     }
 
 
@@ -220,12 +228,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"missing objects: {len(status['missing'])}")
         for bucket_type, name, size in status["missing"][:10]:
             print(f"  {bucket_type}: {name} ({size} bytes)")
-        print(
-            f"project buckets: {status['project_buckets']} "
-            f"(ListBuckets needs {cfg.list_items}: "
-            f"{'ok' if status['list_buckets_ready'] else 'NOT ENOUGH'})"
-        )
-        return 0 if not status["missing"] and status["list_buckets_ready"] else 1
+        ready = status["list_buckets_ready"]
+        if ready is None:
+            print(f"project buckets: unknown ({status['list_buckets_error']})")
+            print("The ListBuckets cell cannot run without storage.buckets.list.")
+        else:
+            print(
+                f"project buckets: {status['project_buckets']} "
+                f"(ListBuckets needs {cfg.list_items}: {'ok' if ready else 'NOT ENOUGH'})"
+            )
+        return 0 if not status["missing"] and ready is not False else 1
     if args.create:
         result = asyncio.run(create_fixtures(cfg))
         print(f"created: {result['created']}, still missing: {result['still_missing']}")

@@ -53,8 +53,9 @@ The VM and both buckets must be in the same region and zone.
 | `scale/wNNN` | 48 | 200 MiB each | WL5 |
 | `list/item-NNNN` | 100 | 1 KiB each | WL7 |
 
-`ListBuckets` needs at least 100 buckets in the project. `seed --check` reports
-the count.
+`ListBuckets` needs at least 100 buckets in the project, and the caller needs
+`storage.buckets.list` on the project. `seed --check` reports the count. Without
+that permission, skip the cell with `--skip-cells wl7-list_buckets-grpc-project`.
 
 ## Running
 
@@ -101,6 +102,12 @@ over environment variables. `--help` lists all of them.
 - **Process CPU and memory.** Each worker reports its CPU seconds and peak RSS.
   These supplement the Cloud Monitoring metrics, which have about one minute of
   resolution. Use `t_start_utc` and `t_end_utc` to query Cloud Monitoring.
+- **Host CPU and memory.** The driver samples whole-host CPU utilization and
+  memory use once per second during the measured window (`host` in the run
+  record). These are the same quantities as the Cloud Monitoring metrics
+  `compute.googleapis.com/instance/cpu/utilization` and
+  `agent.googleapis.com/memory/percent_used`, measured on the VM. Use them when
+  the Monitoring API or Ops Agent is not available.
 - **Fresh process per run.** The Rust clients and the Tokio runtime are
   process-wide and fixed by the first call, so every run starts new workers.
 - **Order.** Native and FFI alternate, and the order flips on every run index.

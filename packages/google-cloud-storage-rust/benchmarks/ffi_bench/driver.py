@@ -308,6 +308,7 @@ def run_once(
     results: Dict[int, Dict[str, Any]] = {}
     probe_result: Dict[str, Any] = {}
     window: Dict[str, float] = {}
+    host = probe.HostSampler()
     try:
         workers.wait_for("READY", cfg.setup_timeout_s, results)
         if duration_mode:
@@ -319,6 +320,7 @@ def run_once(
             }
         sockets = probe.SocketProbe([p.pid for p in workers.procs])
         sockets.start()
+        host.start()
         workers.send_start(window)
         run_timeout = (cfg.warmup_s + cfg.duration_s + 600) if duration_mode else 3600
         workers.wait_for("WINDOW_END", run_timeout, results)
@@ -331,9 +333,12 @@ def run_once(
             if proc.poll() is None:
                 proc.kill()
     finally:
+        host.stop()
         workers.close()
 
     _fill_record(cfg, cell, client, record, results, probe_result, window)
+    # Whole-host CPU and memory during the measured window, sampled on the VM.
+    record["host"] = host.result(record.get("t_start_ns"), record.get("t_end_ns"))
 
     if cell.workload == "wl6" and client != "fake":
         # Outside the measured window: remove every object this run wrote.
@@ -511,8 +516,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if status["missing"]:
             print(f"{len(status['missing'])} fixtures are missing. Run: python -m ffi_bench.seed --create")
             return 2
-        if "wl7" in cfg.workloads and not status["list_buckets_ready"]:
-            print(f"ListBuckets needs {cfg.list_items} buckets; the project has {status['project_buckets']}.")
+        needs_bucket_list = any(cell.op == "list_buckets" for cell in matrix)
+        if needs_bucket_list and status["list_buckets_ready"] is not True:
+            print(
+                f"ListBuckets needs {cfg.list_items} buckets; the project reports "
+                f"{status['project_buckets']}. {status.get('list_buckets_error') or ''}"
+            )
             return 2
 
     done = set()

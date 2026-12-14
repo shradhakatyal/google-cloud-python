@@ -27,6 +27,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import psutil
@@ -163,4 +164,60 @@ class SocketProbe:
             "by_remote_ip_at_max": self._by_ip_at_max,
             "max_threads_per_process": max(self._max_threads.values(), default=0),
             **verdict,
+        }
+
+
+class HostSampler:
+    """Samples whole-host CPU utilization and memory use once per interval.
+
+    These are the same quantities as the Cloud Monitoring metrics
+    ``compute.googleapis.com/instance/cpu/utilization`` and
+    ``agent.googleapis.com/memory/percent_used``, measured on the VM itself.
+    They resolve runs that are shorter than the one-minute Cloud Monitoring
+    resolution, and they work where the Monitoring API is not available.
+    """
+
+    def __init__(self, interval_s: float = 1.0):
+        self._interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        # (wall time in ns, cpu percent since the previous sample, memory percent)
+        self._samples: List[Tuple[int, float, float]] = []
+
+    def _loop(self) -> None:
+        psutil.cpu_percent(interval=None)  # prime the counter
+        while not self._stop.wait(self._interval_s):
+            self._samples.append(
+                (time.time_ns(), psutil.cpu_percent(interval=None), psutil.virtual_memory().percent)
+            )
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="host-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def result(self, t_start_ns: Optional[int], t_end_ns: Optional[int]) -> Dict[str, Any]:
+        """Summarize the samples inside the window; fall back to all samples."""
+        inside = [
+            sample
+            for sample in self._samples
+            if t_start_ns is not None
+            and t_end_ns is not None
+            and t_start_ns <= sample[0] <= t_end_ns + int(self._interval_s * 1e9)
+        ]
+        used = inside or self._samples
+        if not used:
+            return {"samples": 0, "cpu_utilization_pct": None, "cpu_utilization_pct_max": None,
+                    "memory_used_pct_peak": None, "window_matched": False}
+        cpu = [sample[1] for sample in used]
+        return {
+            "samples": len(used),
+            "cpu_utilization_pct": sum(cpu) / len(cpu),
+            "cpu_utilization_pct_max": max(cpu),
+            "memory_used_pct_peak": max(sample[2] for sample in used),
+            "window_matched": bool(inside),
         }

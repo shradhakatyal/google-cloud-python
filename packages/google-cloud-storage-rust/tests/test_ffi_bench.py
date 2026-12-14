@@ -205,6 +205,24 @@ def test_directpath_env_detection():
     assert probe.directpath_env({"GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS": ""}) == []
 
 
+def test_host_sampler_window_and_fallback():
+    import time
+
+    sampler = probe.HostSampler(interval_s=0.05)
+    sampler.start()
+    time.sleep(0.4)
+    sampler.stop()
+    everything = sampler.result(None, None)
+    assert everything["samples"] >= 2
+    assert everything["window_matched"] is False
+    assert 0.0 <= everything["cpu_utilization_pct"] <= 100.0
+    assert 0.0 < everything["memory_used_pct_peak"] <= 100.0
+    now = time.time_ns()
+    inside = sampler.result(now - 10**9, now)
+    assert inside["window_matched"] is True
+    assert probe.HostSampler().result(0, 1)["samples"] == 0
+
+
 def test_process_connections_of_missing_pid_is_empty():
     assert probe.process_connections(2**31 - 1) == []
 
@@ -400,6 +418,9 @@ def test_run_once_duration_mode_uses_separate_processes(tmp_path):
     assert record["measured_s"] == 1.0
     assert record["bytes"] == record["ops"] * cfg.scale_range_size
     assert record["connections"]["requested_total"] == 2
+    # Whole-host CPU and memory are sampled during the window.
+    assert record["host"]["samples"] >= 1
+    assert record["host"]["memory_used_pct_peak"] > 0
     # The measured window excludes the warm-up.
     assert (record["t_end_ns"] - record["t_start_ns"]) / 1e9 == pytest.approx(1.0, abs=0.01)
 
