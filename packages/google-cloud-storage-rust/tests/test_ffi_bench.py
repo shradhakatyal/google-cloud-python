@@ -221,6 +221,13 @@ def test_host_sampler_window_and_fallback():
     inside = sampler.result(now - 10**9, now)
     assert inside["window_matched"] is True
     assert probe.HostSampler().result(0, 1)["samples"] == 0
+    # A run shorter than one interval still gets one sample, taken at stop.
+    short = probe.HostSampler(interval_s=60.0)
+    short.start()
+    time.sleep(0.05)
+    short.stop()
+    short.stop()  # idempotent
+    assert short.result(None, None)["samples"] == 1
 
 
 def test_process_connections_of_missing_pid_is_empty():

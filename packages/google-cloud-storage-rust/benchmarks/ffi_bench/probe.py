@@ -184,21 +184,28 @@ class HostSampler:
         # (wall time in ns, cpu percent since the previous sample, memory percent)
         self._samples: List[Tuple[int, float, float]] = []
 
+    def _sample(self) -> None:
+        self._samples.append(
+            (time.time_ns(), psutil.cpu_percent(interval=None), psutil.virtual_memory().percent)
+        )
+
     def _loop(self) -> None:
-        psutil.cpu_percent(interval=None)  # prime the counter
         while not self._stop.wait(self._interval_s):
-            self._samples.append(
-                (time.time_ns(), psutil.cpu_percent(interval=None), psutil.virtual_memory().percent)
-            )
+            self._sample()
 
     def start(self) -> None:
+        psutil.cpu_percent(interval=None)  # prime the counter at the start of the run
         self._thread = threading.Thread(target=self._loop, name="host-sampler", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        if self._stop.is_set():
+            return
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+            # A final sample, so a run shorter than one interval still has one.
+            self._sample()
 
     def result(self, t_start_ns: Optional[int], t_end_ns: Optional[int]) -> Dict[str, Any]:
         """Summarize the samples inside the window; fall back to all samples."""
