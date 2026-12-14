@@ -230,6 +230,25 @@ def test_matrix_has_the_expected_cells():
     ]
 
 
+def test_skip_cells_removes_matching_cells():
+    blocked = "wl[1-5]-grpc-regional"
+    labels = [cell.label for cell in driver.build_matrix(_cfg(skip_cells=[blocked]))]
+    assert len(labels) == 14
+    assert not any(label.endswith("-grpc-regional") and label[:3] != "wl7" for label in labels)
+    # ListObjects on the Regional bucket is not a BidiRead cell and stays.
+    assert "wl7-list_objects-grpc-regional" in labels
+    assert "wl2-grpc-zonal" in labels and "wl2-json-regional" in labels
+    exact = driver.build_matrix(_cfg(skip_cells=["wl6-json-regional", "wl1-grpc-zonal"]))
+    assert len(exact) == 17
+
+
+def test_dry_run_reports_skipped_cells(capsys):
+    assert driver.main(["--dry-run", "--skip-cells", "wl[1-5]-grpc-regional"]) == 0
+    out = capsys.readouterr().out
+    assert "14 cells x 2 clients x 10 runs = 280 runs" in out
+    assert "skipped by --skip-cells" in out
+
+
 def test_requested_connections():
     cfg = _cfg()
     grpc = driver.Cell("wl5", "grpc", "zonal")

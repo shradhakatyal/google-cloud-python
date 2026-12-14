@@ -70,6 +70,10 @@ cd benchmarks
 # One workload, fewer runs.
 ../.venv/bin/python -m ffi_bench.driver --workloads wl2 --runs 3
 
+# Leave out cells that cannot run. Patterns are globs on the cell label.
+# This one skips the five gRPC read cells on the Standard Regional bucket.
+../.venv/bin/python -m ffi_bench.driver --skip-cells 'wl[1-5]-grpc-regional'
+
 # Continue a session after an interruption.
 ../.venv/bin/python -m ffi_bench.driver --session full-01 --resume
 
@@ -183,6 +187,9 @@ including the 2-process duration mode.
 
 ## Known Limits
 
+- `BidiReadObject` on a Standard Regional bucket needs an allowlist. Without
+  it the five gRPC Regional read cells fail with `PERMISSION_DENIED`. Use
+  `--skip-cells 'wl[1-5]-grpc-regional'` to leave them out.
 - WL6 JSON uses each SDK's default upload path. The upload mode can differ
   between the two SDKs. The run record names the call used.
 - The peak RSS of a worker covers its whole lifetime, including setup.

@@ -86,6 +86,8 @@ class Config:
     runs: int = 10
     clients: List[str] = dataclasses.field(default_factory=lambda: list(CLIENTS))
     workloads: List[str] = dataclasses.field(default_factory=lambda: list(WORKLOADS))
+    # Cell labels or glob patterns to leave out, such as ``wl[1-5]-grpc-regional``.
+    skip_cells: List[str] = dataclasses.field(default_factory=list)
     cooldown_s: float = 5.0
     scale_cooldown_s: float = 120.0
     seed: int = 20261130
@@ -209,6 +211,7 @@ _FIELDS = [
     ("runs", "int", "Runs per configuration and client."),
     ("clients", "list", "Comma-separated clients: native,ffi."),
     ("workloads", "list", "Comma-separated workloads: wl1..wl7."),
+    ("skip_cells", "list", "Comma-separated cell labels or glob patterns to skip."),
     ("cooldown_s", "float", "Pause after a short run, in seconds."),
     ("scale_cooldown_s", "float", "Pause after a WL5 or WL6 run, in seconds."),
     ("seed", "int", "Seed for random offsets, shared by both clients."),

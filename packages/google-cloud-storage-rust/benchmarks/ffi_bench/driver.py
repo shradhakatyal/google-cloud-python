@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import datetime
+import fnmatch
 import json
 import os
 import queue
@@ -64,7 +65,11 @@ class Cell:
 
 
 def build_matrix(cfg: Config) -> List[Cell]:
-    """Return the cells to run, in order, filtered by ``cfg.workloads``."""
+    """Return the cells to run, in order.
+
+    ``cfg.workloads`` selects workloads. ``cfg.skip_cells`` then removes cells
+    whose label matches any of its glob patterns.
+    """
     cells: List[Cell] = []
     for workload in ("wl1",):
         cells += [Cell(workload, "grpc", "regional"), Cell(workload, "grpc", "zonal")]
@@ -83,7 +88,12 @@ def build_matrix(cfg: Config) -> List[Cell]:
         # ListBuckets is project-scoped, so it has no bucket-type dimension.
         Cell("wl7", "grpc", "project", "list_buckets"),
     ]
-    return [cell for cell in cells if cell.workload in cfg.workloads]
+    return [
+        cell
+        for cell in cells
+        if cell.workload in cfg.workloads
+        and not any(fnmatch.fnmatchcase(cell.label, pattern) for pattern in cfg.skip_cells)
+    ]
 
 
 def workload_params(cfg: Config, cell: Cell) -> Dict[str, Any]:
@@ -469,6 +479,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         total = len(matrix) * len(cfg.clients) * cfg.runs
         print(f"{len(matrix)} cells x {len(cfg.clients)} clients x {cfg.runs} runs = {total} runs")
+        if cfg.skip_cells:
+            print(f"skipped by --skip-cells: {', '.join(cfg.skip_cells)}")
         for cell in matrix:
             procs = cfg.workers if cell.workload in DURATION_WORKLOADS else 1
             print(f"  {cell.label:<30} processes={procs}")
