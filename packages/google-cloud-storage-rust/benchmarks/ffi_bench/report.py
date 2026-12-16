@@ -62,6 +62,11 @@ METRICS = [
         "TCP connections (observed max)",
         lambda r: (r.get("connections") or {}).get("observed_max_total"),
     ),
+    (
+        "connections_active",
+        "TCP connections that carried data",
+        lambda r: (r.get("connections") or {}).get("active_total"),
+    ),
 ]
 
 RUN_COLUMNS = [
@@ -93,6 +98,7 @@ RUN_COLUMNS = [
     "peak_rss_mib",
     "connections_requested",
     "connections_observed",
+    "connections_active",
     "connections_parity_ok",
     "cloudpath_ok",
     "tokio_threads_per_process",

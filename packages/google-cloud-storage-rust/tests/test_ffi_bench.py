@@ -234,6 +234,55 @@ def test_process_connections_of_missing_pid_is_empty():
     assert probe.process_connections(2**31 - 1) == []
 
 
+_SS_OUTPUT = """\
+0      0          10.128.0.5:33582      142.250.1.207:443
+\t cubic wscale:8,10 rto:204 mss:1408 bytes_sent:7699 bytes_acked:7700 bytes_received:14464 segs_out:14
+0      0      [2600:1900:4000:1::5]:40000      [2607:f8b0:4001:c5a::cf]:443
+\t cubic rto:204 bytes_sent:1000000 bytes_acked:1000000 bytes_received:5000000 segs_out:14
+0      0      [::ffff:10.128.0.5]:40001      [::ffff:142.250.1.207]:443
+\t cubic rto:204 bytes_acked:300 segs_out:14
+"""
+
+
+def test_parse_ss_reads_byte_counters_per_connection():
+    counts = probe.parse_ss(_SS_OUTPUT)
+    assert counts == {
+        (33582, "142.250.1.207"): 7700 + 14464,
+        (40000, "2607:f8b0:4001:c5a::cf"): 6000000,
+        # An IPv4-mapped address compares equal to the plain IPv4 address.
+        (40001, "142.250.1.207"): 300,
+    }
+    assert probe.parse_ss("") == {}
+
+
+def test_count_active_ignores_idle_connections():
+    mib = 1024 * 1024
+    assert probe.count_active([]) == 0
+    assert probe.count_active([10 * mib] * 4) == 4
+    # A handshake alone is under the byte floor.
+    assert probe.count_active([10 * mib, 20 * 1024, 20 * 1024, 20 * 1024]) == 1
+    # A connection far below the busiest one in the process is not active.
+    assert probe.count_active([1000 * mib, 10 * mib]) == 1
+
+
+def test_socket_probe_reports_active_connections(monkeypatch):
+    pid = os.getpid()
+    sockets = probe.SocketProbe([pid])
+    conns = [(5000 + i, "142.250.1.207", 443) for i in range(4)]
+    monkeypatch.setattr(probe, "process_connections", lambda _pid: conns)
+    moved = {(5000, "142.250.1.207"): 9_000_000, (5001, "142.250.1.207"): 8_000_000,
+             (5002, "142.250.1.207"): 9_500_000, (5003, "142.250.1.207"): 20_000}
+    monkeypatch.setattr(probe, "connection_bytes", lambda: moved)
+    result = sockets.stop()
+    assert result["observed_max_total"] == 4
+    assert result["active_total"] == 3
+    assert result["active_min_per_process"] == 3
+
+    # Without ss the count is unknown, never zero.
+    monkeypatch.setattr(probe, "connection_bytes", lambda: None)
+    assert probe.SocketProbe([pid]).stop()["active_total"] is None
+
+
 # --------------------------------------------------------------------------
 # matrix
 # --------------------------------------------------------------------------
@@ -306,6 +355,43 @@ def test_requested_connections():
     assert driver.requested_connections(cfg, wl3_json, "ffi") is None
     assert driver.json_concurrency(cfg, wl3_json) == 50
     assert driver.json_concurrency(cfg, grpc) == 1
+
+
+def test_grpc_connections_apply_to_grpc_data_cells_only():
+    cfg = _cfg(grpc_connections=4)
+    for client in ("native", "ffi"):
+        for workload in ("wl1", "wl2", "wl3", "wl4", "wl5", "wl6"):
+            cell = driver.Cell(workload, "grpc", "zonal")
+            assert driver.requested_connections(cfg, cell, client) == 4
+        # JSON and the list calls stay on one connection for both clients.
+        assert driver.requested_connections(cfg, driver.Cell("wl5", "json", "regional"), client) == 1
+        assert (
+            driver.requested_connections(
+                cfg, driver.Cell("wl7", "grpc", "zonal", "list_objects"), client
+            )
+            == 1
+        )
+    spec = driver.worker_spec(cfg, driver.Cell("wl2", "grpc", "zonal"), "ffi", 0, "run-1")
+    assert spec["grpc_connections"] == 4
+    spec = driver.worker_spec(cfg, driver.Cell("wl2", "json", "regional"), "ffi", 0, "run-1")
+    assert spec["grpc_connections"] == 1
+    with pytest.raises(ValueError, match="grpc_connections"):
+        _cfg(grpc_connections=0).validate()
+
+
+def test_timed_window_per_workload():
+    cfg = _cfg(duration_s=180.0, warmup_s=15.0)
+    # Count mode by default for the single-process workloads.
+    assert driver.timed_window(cfg, driver.Cell("wl2", "grpc", "zonal")) is None
+    assert driver.timed_window(cfg, driver.Cell("wl5", "grpc", "zonal")) == (15.0, 180.0)
+    cfg = _cfg(duration_s=180.0, warmup_s=15.0, short_duration_s=45.0, short_warmup_s=10.0)
+    for workload in ("wl1", "wl2", "wl3", "wl7"):
+        assert driver.timed_window(cfg, driver.Cell(workload, "grpc", "zonal")) == (10.0, 45.0)
+    # WL4 keeps its fixed read count; it only gains the warm-up.
+    wl4 = driver.Cell("wl4", "grpc", "zonal")
+    assert driver.timed_window(cfg, wl4) is None
+    assert driver.workload_params(cfg, wl4)["warmup_s"] == 10.0
+    assert driver.timed_window(cfg, driver.Cell("wl6", "grpc", "zonal")) == (15.0, 180.0)
 
 
 def test_worker_spec_objects_and_prefixes():
@@ -412,6 +498,139 @@ def test_run_once_count_mode_with_fake_client(tmp_path):
     assert "_latencies_s" not in record
     samples = json.load(open(tmp_path / "samples" / f"{record['run_id']}.json"))
     assert len(samples["latencies_s"]) == 3
+
+
+def test_run_once_short_timed_mode_with_fake_client(tmp_path):
+    cfg = _cfg(clients=["fake"], range_count=4, short_duration_s=0.6, short_warmup_s=0.2)
+    for workload in ("wl1", "wl2", "wl3"):
+        record = driver.run_once(
+            cfg, driver.Cell(workload, "grpc", "zonal"), "fake", 1, "sess", str(tmp_path)
+        )
+        assert record["status"] == "ok", record.get("error")
+        assert record["timed"] is True and record["workers"] == 1
+        assert record["ops"] > 0 and record["unmeasured_ops"] > 0
+        assert record["window_s"] == pytest.approx(0.6, abs=0.01)
+        # One process: throughput uses the busy time, not the window length.
+        assert 0 < record["measured_s"] <= 0.6
+        assert record["latency_ms"]["count"] == record["ops"]
+        assert (record["t_end_ns"] - record["t_start_ns"]) / 1e9 == pytest.approx(0.6, abs=0.01)
+        if workload != "wl1":
+            assert record["bytes"] == record["ops"] * 4 * cfg.range_size
+
+
+def test_run_once_wl4_warms_up_then_reads_a_fixed_count(tmp_path):
+    cfg = _cfg(clients=["fake"], random_count=5, short_duration_s=0.6, short_warmup_s=0.3)
+    record = driver.run_once(
+        cfg, driver.Cell("wl4", "grpc", "zonal"), "fake", 1, "sess", str(tmp_path)
+    )
+    assert record["status"] == "ok", record.get("error")
+    assert record["timed"] is False
+    assert record["ops"] == 5 and record["latency_ms"]["count"] == 5
+    assert record["unmeasured_ops"] > 0
+    # The measured part excludes the warm-up.
+    assert record["window_s"] < 0.3
+
+
+def test_readers_and_native_clients_rotate_over_connections(monkeypatch):
+    import asyncio
+
+    from ffi_bench import backends, workloads
+
+    class CountingReader:
+        def __init__(self):
+            self.reads = 0
+
+        async def read(self, ranges):
+            self.reads += 1
+            return sum(length for _, length in ranges)
+
+        async def close(self):
+            return None
+
+    class CountingBackend(backends.FakeBackend):
+        def __init__(self):
+            super().__init__(delay_s=0)
+            self.readers = []
+
+        async def open_reader(self, bucket, object_name):
+            self.readers.append(CountingReader())
+            return self.readers[-1]
+
+    backend = CountingBackend()
+    spec = {
+        "api": "grpc",
+        "grpc_connections": 4,
+        "params": {"range_count": 8, "range_size": 16, "range_stride": 32, "passes": 3},
+    }
+    workload = workloads.SerialRangesWorkload(backend, spec)
+
+    async def run():
+        await workload.setup()
+        return await workload.run(None)
+
+    result = asyncio.run(run())
+    assert result["ops"] == 3
+    # One reader per connection, and the reads are spread evenly over them.
+    assert len(backend.readers) == 4
+    assert [reader.reads for reader in backend.readers] == [7, 7, 7, 7]
+
+    native = backends.NativeBackend("p", grpc_connections=4)
+    monkeypatch.setattr(native, "_grpc_at", lambda index: index)
+    assert [native._next_grpc() for _ in range(6)] == [0, 1, 2, 3, 0, 1]
+    assert native._grpc() == 0
+
+
+def test_readers_end_up_on_distinct_connections(monkeypatch):
+    """A client that places streams at random still gets one reader per connection."""
+    import asyncio
+
+    from ffi_bench import backends, workloads
+
+    placements = [0, 0, 1, 0, 2, 2, 3]  # connection picked for each open, in order
+    counters = {(5000 + i, "142.250.1.207"): 6000 for i in range(4)}
+
+    class PlacedReader:
+        def __init__(self, connection):
+            self.connection = connection
+            self.closed = False
+
+        async def read(self, ranges):
+            got = sum(length for _, length in ranges)
+            counters[(5000 + self.connection, "142.250.1.207")] += got
+            return got
+
+        async def close(self):
+            self.closed = True
+
+    class RandomPlacementBackend(backends.FakeBackend):
+        def __init__(self):
+            super().__init__(delay_s=0)
+            self.readers = []
+
+        async def open_reader(self, bucket, object_name):
+            self.readers.append(PlacedReader(placements[len(self.readers)]))
+            return self.readers[-1]
+
+    monkeypatch.setattr(workloads, "_own_connection_bytes", lambda: dict(counters))
+    backend = RandomPlacementBackend()
+    workload = workloads.ScaleReadWorkload(backend, {"api": "grpc", "grpc_connections": 4})
+    asyncio.run(workload._open_reader())
+
+    kept = [reader for reader in backend.readers if not reader.closed]
+    assert sorted(reader.connection for reader in kept) == [0, 1, 2, 3]
+    assert workload.reader_spread == {
+        "readers": 4,
+        "opens": 7,
+        "placed_on_distinct_connections": 4,
+    }
+    # The three readers that shared a connection were closed.
+    assert [reader.connection for reader in backend.readers if reader.closed] == [0, 0, 2]
+
+    # Counters that do not single out one connection: keep readers as they come.
+    assert workloads._busiest_connection({}, {}, 1000) is None
+    both = {(1, "a"): 5000, (2, "a"): 5000}
+    assert workloads._busiest_connection({}, both, 4096) is None
+    assert workloads._busiest_connection({(1, "a"): 4000}, both, 4096) == (2, "a")
 
 
 def test_run_once_duration_mode_uses_separate_processes(tmp_path):

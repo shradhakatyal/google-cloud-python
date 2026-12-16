@@ -20,12 +20,18 @@ connections to port 443 and the remote addresses, then classifies them.
 
 A connection to a DirectPath address fails the run. The ranges below are the
 ones Cloud Storage documents for direct connectivity egress rules.
+
+The probe also reads the kernel byte counters of each connection with ``ss``,
+where it is installed. A connection that only opened and one that carried the
+workload look the same to ``psutil``; the byte counters tell them apart.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import os
+import re
+import subprocess
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -48,7 +54,85 @@ DIRECTPATH_ENV_VARS = (
 
 HTTPS_PORT = 443
 
+# A connection is "active" when it moved at least this many bytes and at least
+# this share of the busiest connection in the same process. A TLS handshake
+# alone stays under the byte floor.
+ACTIVE_MIN_BYTES = 64 * 1024
+ACTIVE_MIN_SHARE = 0.05
+
 Connection = Tuple[int, str, int]  # (local port, remote ip, remote port)
+
+_SS_COMMAND = ("ss", "-H", "-t", "-i", "-n", "state", "established", "dport", "=", ":443")
+_SS_COUNTER = re.compile(r"\b(bytes_sent|bytes_acked|bytes_received):(\d+)")
+
+
+def normalize_ip(ip: str) -> str:
+    """Canonical text for an address, so psutil and ss values compare equal."""
+    text = ip.strip("[]").split("%")[0]
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def parse_ss(text: str) -> Dict[Tuple[int, str], int]:
+    """Parse ``ss -H -t -i -n`` output.
+
+    Returns ``{(local port, remote ip): bytes sent + bytes received}``. ``ss``
+    prints one line per socket and the counters on the next, indented, line
+    (or on the same line with ``-O``).
+    """
+    found: Dict[Tuple[int, str], int] = {}
+    key: Optional[Tuple[int, str]] = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            key = None
+            tokens = line.split()
+            # Skip the State column when it is present, then Recv-Q and Send-Q.
+            first = 0 if tokens[0].isdigit() else 1
+            if len(tokens) < first + 4:
+                continue
+            local, peer = tokens[first + 2], tokens[first + 3]
+            local_port = local.rsplit(":", 1)[-1]
+            peer_ip = peer.rsplit(":", 1)[0]
+            if not local_port.isdigit():
+                continue
+            key = (int(local_port), normalize_ip(peer_ip))
+            found.setdefault(key, 0)
+        if key is None:
+            continue
+        counters = {name: int(value) for name, value in _SS_COUNTER.findall(line)}
+        if counters:
+            sent = max(counters.get("bytes_sent", 0), counters.get("bytes_acked", 0))
+            found[key] = max(found[key], sent + counters.get("bytes_received", 0))
+    return found
+
+
+def connection_bytes() -> Optional[Dict[Tuple[int, str], int]]:
+    """Byte counters of every established connection to port 443, or None."""
+    try:
+        out = subprocess.run(
+            _SS_COMMAND, capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return parse_ss(out.stdout)
+
+
+def count_active(byte_counts: Iterable[int]) -> int:
+    """Count the connections of one process that carried workload data."""
+    counts = list(byte_counts)
+    if not counts:
+        return 0
+    floor = max(ACTIVE_MIN_BYTES, ACTIVE_MIN_SHARE * max(counts))
+    return sum(1 for count in counts if count >= floor)
 
 
 def is_directpath(ip: str) -> bool:
@@ -100,9 +184,13 @@ def classify(remote_ips: Iterable[str]) -> Dict[str, Any]:
 class SocketProbe:
     """Samples the sockets of a set of processes on a background thread."""
 
-    def __init__(self, pids: Iterable[int], interval_s: float = 0.25):
+    def __init__(self, pids: Iterable[int], interval_s: float = 0.25, bytes_interval_s: float = 2.0):
         self._pids = list(pids)
         self._interval_s = interval_s
+        self._bytes_interval_s = bytes_interval_s
+        self._bytes: Dict[Tuple[int, str], int] = {}
+        self._bytes_samples = 0
+        self._bytes_next = 0.0
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._max_per_pid: Dict[int, int] = {pid: 0 for pid in self._pids}
@@ -134,9 +222,22 @@ class SocketProbe:
             self._by_ip_at_max = dict(sorted(by_ip.items()))
         self._samples += 1
 
+    def sample_bytes(self) -> None:
+        """Record the byte counters. Counters only grow, so keep the largest."""
+        counts = connection_bytes()
+        if counts is None:
+            return
+        for key, value in counts.items():
+            if value > self._bytes.get(key, -1):
+                self._bytes[key] = value
+        self._bytes_samples += 1
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             self.sample()
+            if time.monotonic() >= self._bytes_next:
+                self.sample_bytes()
+                self._bytes_next = time.monotonic() + self._bytes_interval_s
             self._stop.wait(self._interval_s)
 
     def start(self) -> None:
@@ -145,11 +246,30 @@ class SocketProbe:
 
     def stop(self) -> Dict[str, Any]:
         """Take a final sample, stop the thread, and return the result."""
+        # Sample first: the workers start their teardown right after the window.
         self.sample()
+        self.sample_bytes()
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=10)
         return self.result()
+
+    def _active(self) -> Dict[str, Any]:
+        """Connections that carried data, per process and in total."""
+        if not self._bytes_samples:
+            return {"byte_samples": 0, "active_total": None}
+        per_pid: Dict[int, List[int]] = {pid: [] for pid in self._pids}
+        for pid, conn in self._distinct:
+            per_pid[pid].append(self._bytes.get((conn[0], normalize_ip(conn[1])), 0))
+        active = [count_active(counts) for counts in per_pid.values()]
+        moved = [sum(counts) for counts in per_pid.values()]
+        return {
+            "byte_samples": self._bytes_samples,
+            "active_total": sum(active),
+            "active_max_per_process": max(active, default=0),
+            "active_min_per_process": min(active, default=0),
+            "socket_bytes_total": sum(moved),
+        }
 
     def result(self) -> Dict[str, Any]:
         remote_ips = [conn[1] for _pid, conn in self._distinct]
@@ -163,6 +283,7 @@ class SocketProbe:
             "distinct_connections_seen": len(self._distinct),
             "by_remote_ip_at_max": self._by_ip_at_max,
             "max_threads_per_process": max(self._max_threads.values(), default=0),
+            **self._active(),
             **verdict,
         }
 

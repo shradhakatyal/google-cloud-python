@@ -20,7 +20,8 @@ the Tokio runtime are process-wide and fixed by the first call.
 Protocol on stdin and stdout, one line per message, ``<TAG> <json>``:
 
 1. worker -> driver ``READY``: setup is done and the client is warm.
-2. driver -> worker ``START``: carries the window for duration workloads.
+2. driver -> worker ``START``: carries the window for timed runs. A run is
+   timed when the payload has ``end_epoch``; otherwise it is a count run.
 3. worker -> driver ``WINDOW_END``: the timed section is over. The driver
    stops its socket probe here, so teardown sockets are never counted.
 4. worker -> driver ``RESULT``: samples and process metrics, or an error.
@@ -39,7 +40,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from . import probe
 from .backends import library_versions, make_backend
-from .workloads import DURATION_WORKLOADS, WORKLOAD_CLASSES
+from .workloads import WORKLOAD_CLASSES
 
 
 def _emit(tag: str, payload: Dict[str, Any]) -> None:
@@ -91,6 +92,7 @@ async def _run(spec: Dict[str, Any]) -> Dict[str, Any]:
         spec["client"],
         spec.get("project", ""),
         json_concurrency=int(spec.get("json_concurrency", 1)),
+        grpc_connections=int(spec.get("grpc_connections", 1)),
     )
     workload = WORKLOAD_CLASSES[spec["workload"]](backend, spec)
     await workload.setup()
@@ -98,7 +100,7 @@ async def _run(spec: Dict[str, Any]) -> Dict[str, Any]:
 
     start = await _read_start()
     window: Optional[Tuple[float, float]] = None
-    if spec["workload"] in DURATION_WORKLOADS:
+    if "end_epoch" in start:
         window = (_to_monotonic(start["warm_end_epoch"]), _to_monotonic(start["end_epoch"]))
         delay = start["start_epoch"] - time.time()
         if delay > 0:
@@ -136,6 +138,7 @@ async def _run(spec: Dict[str, Any]) -> Dict[str, Any]:
         "wall_s": wall_s,
         "process": process,
         "backend": describe,
+        "reader_spread": workload.reader_spread,
         "versions": library_versions(),
         **result,
     }

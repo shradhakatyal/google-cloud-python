@@ -22,6 +22,9 @@ Usage::
 Every run starts fresh worker processes: one for WL1 to WL4 and WL7, and
 ``workers`` (48 by default) for WL5 and WL6. Native and FFI runs alternate, and
 the order flips on every run index, so neither client always goes first.
+
+WL5 and WL6 always run for a time window. WL1, WL2, WL3 and WL7 run for a
+window when ``short_duration_s`` is set, and for a fixed count otherwise.
 """
 
 from __future__ import annotations
@@ -46,6 +49,8 @@ from .config import Config
 from .workloads import DURATION_WORKLOADS
 
 SCHEMA_VERSION = 1
+# Single-process workloads that run for a window when short_duration_s is set.
+SHORT_TIMED_WORKLOADS = ("wl1", "wl2", "wl3", "wl7")
 _BENCH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -122,6 +127,7 @@ def workload_params(cfg: Config, cell: Cell) -> Dict[str, Any]:
             "random_size": cfg.random_size,
             "object_size": cfg.small_object_size,
             "seed": cfg.seed,
+            "warmup_s": cfg.short_warmup_s,
         }
     if cell.workload == "wl5":
         return {
@@ -141,6 +147,17 @@ def json_concurrency(cfg: Config, cell: Cell) -> int:
     return 1
 
 
+def grpc_connections(cfg: Config, cell: Cell) -> int:
+    """gRPC data connections one worker process holds, for both clients.
+
+    JSON requests and the list calls (WL7) stay on one connection, because the
+    FFI binding has no setting to open more for them.
+    """
+    if cell.api == "grpc" and cell.workload != "wl7":
+        return cfg.grpc_connections
+    return 1
+
+
 def requested_connections(cfg: Config, cell: Cell, client: str) -> Optional[int]:
     """Connections one worker process is expected to hold, if it is known.
 
@@ -149,7 +166,16 @@ def requested_connections(cfg: Config, cell: Cell, client: str) -> Optional[int]
     """
     if cell.api == "json" and cell.workload == "wl3":
         return cfg.range_count if client == "native" else None
-    return 1
+    return grpc_connections(cfg, cell)
+
+
+def timed_window(cfg: Config, cell: Cell) -> Optional[Tuple[float, float]]:
+    """Return ``(warm-up seconds, measured seconds)``, or None for a count run."""
+    if cell.workload in DURATION_WORKLOADS:
+        return (cfg.warmup_s, cfg.duration_s)
+    if cell.workload in SHORT_TIMED_WORKLOADS and cfg.short_duration_s > 0:
+        return (cfg.short_warmup_s, cfg.short_duration_s)
+    return None
 
 
 def worker_spec(
@@ -173,6 +199,7 @@ def worker_spec(
         "prefix": prefix,
         "worker_index": worker_index,
         "json_concurrency": json_concurrency(cfg, cell),
+        "grpc_connections": grpc_connections(cfg, cell),
         "params": workload_params(cfg, cell),
     }
 
@@ -284,8 +311,8 @@ def run_once(
 ) -> Dict[str, Any]:
     """Run one configuration once and return its record."""
     run_id = f"{session}-{cell.label}-{client}-r{run_index:02d}"
-    duration_mode = cell.workload in DURATION_WORKLOADS
-    nprocs = cfg.workers if duration_mode else 1
+    timed = timed_window(cfg, cell)
+    nprocs = cfg.workers if cell.workload in DURATION_WORKLOADS else 1
     specs = [worker_spec(cfg, cell, client, i, run_id) for i in range(nprocs)]
     record: Dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -311,18 +338,19 @@ def run_once(
     host = probe.HostSampler()
     try:
         workers.wait_for("READY", cfg.setup_timeout_s, results)
-        if duration_mode:
+        if timed is not None:
+            warmup_s, duration_s = timed
             start = time.time() + 2.0
             window = {
                 "start_epoch": start,
-                "warm_end_epoch": start + cfg.warmup_s,
-                "end_epoch": start + cfg.warmup_s + cfg.duration_s,
+                "warm_end_epoch": start + warmup_s,
+                "end_epoch": start + warmup_s + duration_s,
             }
         sockets = probe.SocketProbe([p.pid for p in workers.procs])
         sockets.start()
         host.start()
         workers.send_start(window)
-        run_timeout = (cfg.warmup_s + cfg.duration_s + 600) if duration_mode else 3600
+        run_timeout = (sum(timed) + 600) if timed is not None else 3600
         workers.wait_for("WINDOW_END", run_timeout, results)
         probe_result = sockets.stop()
         workers.wait_for("RESULT", 1800, results)
@@ -370,22 +398,27 @@ def _fill_record(
     latencies: List[float] = [v for r in ok for v in r.get("latencies_s", [])]
     total_bytes = sum(r.get("bytes", 0) for r in ok)
     total_ops = sum(r.get("ops", 0) for r in ok)
-    duration_mode = cell.workload in DURATION_WORKLOADS
+    wall_s = max((r.get("wall_s", 0.0) for r in ok), default=0.0)
 
-    if duration_mode and window:
+    if window:
         t_start_ns = int(window["warm_end_epoch"] * 1e9)
         t_end_ns = int(window["end_epoch"] * 1e9)
-        measured_s = cfg.duration_s
+        span_s = window["end_epoch"] - window["warm_end_epoch"]
     else:
         t_start_ns = min((r["t_start_ns"] for r in ok), default=None)
         t_end_ns = max((r["t_end_ns"] for r in ok), default=None)
-        # Busy time: the sum of timed sections, excluding untimed gaps.
+        # WL4 reports its own measured part, which excludes its warm-up reads.
+        span_s = (t_end_ns - t_start_ns) / 1e9 if ok else wall_s
+    if window and cell.workload in DURATION_WORKLOADS:
+        # Many processes: throughput is the total over the shared window.
+        measured_s = span_s
+    else:
+        # One process. Busy time: the sum of timed sections, excluding untimed
+        # gaps, in the count mode and in the short timed mode alike.
         measured_s = sum(latencies)
 
     cpu_s = sum(r["process"]["cpu_s"] for r in ok)
     ncpu = os.cpu_count() or 1
-    wall_s = max((r.get("wall_s", 0.0) for r in ok), default=0.0)
-    span_s = cfg.duration_s if duration_mode else wall_s
 
     per_process = requested_connections(cfg, cell, client)
     requested_total = per_process * record["workers"] if per_process is not None else None
@@ -394,6 +427,20 @@ def _fill_record(
         "requested_per_process": per_process,
         "requested_total": requested_total,
         "parity_ok": (observed == requested_total) if requested_total is not None else None,
+        # True when every expected connection carried data, not only opened.
+        "all_active": (
+            probe_result.get("active_total") == requested_total
+            if requested_total is not None and probe_result.get("active_total") is not None
+            else None
+        ),
+        # Reader placement: opens used to get one reader on every connection.
+        "reader_opens_max": max(
+            ((r.get("reader_spread") or {}).get("opens", 0) for r in ok), default=0
+        ),
+        "readers_placed_min": min(
+            ((r.get("reader_spread") or {}).get("placed_on_distinct_connections", 0) for r in ok),
+            default=0,
+        ),
         **{k: v for k, v in probe_result.items() if k not in ("remote_ips", "directpath_ips", "cloudpath_only")},
     }
     cloudpath = {
@@ -411,6 +458,8 @@ def _fill_record(
             "t_start_utc": _iso(t_start_ns),
             "t_end_utc": _iso(t_end_ns),
             "measured_s": measured_s,
+            "window_s": span_s,
+            "timed": bool(window),
             "wall_s": wall_s,
             "ops": total_ops,
             "bytes": total_bytes,
@@ -469,7 +518,8 @@ def _one_line(record: Dict[str, Any]) -> str:
         f"{record['status']:<8} p50/p90/p99={fmt(lat.get('p50'))}/{fmt(lat.get('p90'))}/"
         f"{fmt(lat.get('p99'))} ms  {fmt(record.get('throughput_mb_s'), '.1f')} MB/s  "
         f"{fmt(record.get('ops_per_s'), '.1f')} ops/s  "
-        f"conns={conn.get('observed_max_total')}/{conn.get('requested_total')}"
+        f"conns={conn.get('observed_max_total')}/{conn.get('requested_total')} "
+        f"active={conn.get('active_total')}"
     )
 
 
@@ -496,7 +546,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"skipped by --skip-cells: {', '.join(cfg.skip_cells)}")
         for cell in matrix:
             procs = cfg.workers if cell.workload in DURATION_WORKLOADS else 1
-            print(f"  {cell.label:<30} processes={procs}")
+            timed = timed_window(cfg, cell)
+            mode = f"{timed[1]:g}s after {timed[0]:g}s warm-up" if timed else "count"
+            native = requested_connections(cfg, cell, "native")
+            ffi = requested_connections(cfg, cell, "ffi")
+            print(
+                f"  {cell.label:<30} processes={procs} "
+                f"connections/process=native:{native},ffi:{'sdk-managed' if ffi is None else ffi} "
+                f"mode={mode}"
+            )
         return 0
 
     blocked = probe.directpath_env()

@@ -126,6 +126,19 @@ class Config:
     list_calls: int = 100
     list_items: int = 100
 
+    # --- Timed mode for the single-process workloads --------------------------
+    # 0 keeps the count mode above. A positive ``short_duration_s`` runs WL1,
+    # WL2, WL3 and WL7 for that many seconds, after ``short_warmup_s`` seconds
+    # of unmeasured operations. WL4 keeps its fixed read count and only gains
+    # the warm-up.
+    short_duration_s: float = 0.0
+    short_warmup_s: float = 0.0
+
+    # --- Connections ----------------------------------------------------------
+    # gRPC data connections per worker process, the same for both clients.
+    # JSON and the list calls always use one connection per process.
+    grpc_connections: int = 1
+
     def validate(self, require_environment: bool = True) -> None:
         """Raise ``ValueError`` when the configuration cannot be run."""
         if require_environment:
@@ -154,6 +167,10 @@ class Config:
             raise ValueError("workers must be >= 1")
         if self.duration_s <= 0 or self.warmup_s < 0:
             raise ValueError("duration_s must be > 0 and warmup_s >= 0")
+        if self.short_duration_s < 0 or self.short_warmup_s < 0:
+            raise ValueError("short_duration_s and short_warmup_s must be >= 0")
+        if self.grpc_connections < 1:
+            raise ValueError("grpc_connections must be >= 1")
         if not self.prefix or not self.prefix.endswith("/"):
             raise ValueError("prefix must be non-empty and end with '/'")
         last_range_end = (self.range_count - 1) * self.range_stride + self.range_size
@@ -240,6 +257,9 @@ _FIELDS = [
     ("append_size", "size", "WL6 gRPC: bytes per append."),
     ("list_calls", "int", "WL7: calls per run."),
     ("list_items", "int", "WL7: items requested per call."),
+    ("short_duration_s", "float", "WL1/WL2/WL3/WL7: measured seconds; 0 keeps the count mode."),
+    ("short_warmup_s", "float", "WL1 to WL4 and WL7: warm-up seconds before the measured part."),
+    ("grpc_connections", "int", "gRPC data connections per worker process, for both clients."),
 ]
 
 

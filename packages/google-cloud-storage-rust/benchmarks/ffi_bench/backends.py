@@ -19,10 +19,13 @@ never branches on the client. Two rules are enforced here and nowhere else:
 
 * **Cloudpath only.** Every gRPC client is built with
   ``attempt_direct_path=False``. There is no switch to turn DirectPath on.
-* **One connection per process** unless a workload asks for more. The native
+* **The same connection count on both clients.** A process holds
+  ``grpc_connections`` gRPC data connections (1 by default). The native SDK has
+  no channel pool, so the native adapter creates that many
+  ``AsyncGrpcClient`` objects and uses them in turn. The FFI client is built
+  with ``subchannel_count=grpc_connections`` and ``stream_count=1``. The native
   JSON client gets an ``HTTPAdapter`` pool of exactly ``json_concurrency``
-  connections. The FFI client is built with ``subchannel_count=1`` and
-  ``stream_count=1``.
+  connections.
 
 The native adapter calls the public ``google.cloud.storage`` API directly. It
 does not go through ``google.cloud.storage_rust`` with ``backend="python"``.
@@ -153,23 +156,38 @@ class NativeBackend(Backend):
 
     name = "native"
 
-    def __init__(self, project: str, json_concurrency: int = 1):
+    def __init__(self, project: str, json_concurrency: int = 1, grpc_connections: int = 1):
         self._project = project
         self._json_concurrency = max(1, json_concurrency)
-        self._grpc_client: Any = None
+        # One AsyncGrpcClient is one grpc.aio channel, which is one TCP
+        # connection. The SDK has no channel pool, so more connections means
+        # more clients. They are created on first use.
+        self._grpc_connections = max(1, grpc_connections)
+        self._grpc_clients: List[Any] = []
+        self._grpc_index = 0
         self._json_client: Any = None
         self._blobs: Dict[Tuple[str, str], Any] = {}
         self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
     # -- clients -----------------------------------------------------------
 
-    def _grpc(self) -> Any:
-        if self._grpc_client is None:
-            from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+    def _grpc_at(self, index: int) -> Any:
+        from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
 
+        while len(self._grpc_clients) <= index:
             # Cloudpath only: never let the SDK pick the google-c2p resolver.
-            self._grpc_client = AsyncGrpcClient(attempt_direct_path=False)
-        return self._grpc_client
+            self._grpc_clients.append(AsyncGrpcClient(attempt_direct_path=False))
+        return self._grpc_clients[index]
+
+    def _grpc(self) -> Any:
+        """The first client. List calls use it, so they stay on one connection."""
+        return self._grpc_at(0)
+
+    def _next_grpc(self) -> Any:
+        """The next client in turn. Opens and writes spread over all connections."""
+        client = self._grpc_at(self._grpc_index % self._grpc_connections)
+        self._grpc_index += 1
+        return client
 
     def _json(self) -> Any:
         if self._json_client is None:
@@ -200,7 +218,7 @@ class NativeBackend(Backend):
             AsyncMultiRangeDownloader,
         )
 
-        mrd = await AsyncMultiRangeDownloader.create_mrd(self._grpc(), bucket, object_name)
+        mrd = await AsyncMultiRangeDownloader.create_mrd(self._next_grpc(), bucket, object_name)
         return _NativeReader(mrd)
 
     def _json_read_one(self, bucket: str, object_name: str, spec: Range) -> int:
@@ -237,7 +255,7 @@ class NativeBackend(Backend):
             AsyncAppendableObjectWriter,
         )
 
-        writer = AsyncAppendableObjectWriter(self._grpc(), bucket, object_name)
+        writer = AsyncAppendableObjectWriter(self._next_grpc(), bucket, object_name)
         await writer.open()
         remaining = size
         while remaining > 0:
@@ -287,6 +305,8 @@ class NativeBackend(Backend):
         return {
             "client": self.name,
             "attempt_direct_path": False,
+            "grpc_connections": self._grpc_connections,
+            "grpc_clients_created": len(self._grpc_clients),
             "json_pool_maxsize": self._json_concurrency,
             "json_upload": "blob.upload_from_string (SDK default: resumable above 8 MiB)",
         }
@@ -436,12 +456,23 @@ class FakeBackend(Backend):
         return limit
 
 
-def make_backend(client: str, project: str, json_concurrency: int = 1) -> Backend:
-    """Build the adapter for ``client`` (``native``, ``ffi`` or ``fake``)."""
+def make_backend(
+    client: str, project: str, json_concurrency: int = 1, grpc_connections: int = 1
+) -> Backend:
+    """Build the adapter for ``client`` (``native``, ``ffi`` or ``fake``).
+
+    ``grpc_connections`` is the number of gRPC data connections one process
+    holds. Both clients get the same number: the native adapter creates that
+    many clients, and the FFI adapter sets that many subchannels. Each reader
+    is one stream (``stream_count=1``), and the workload opens one reader per
+    connection.
+    """
     if client == "native":
-        return NativeBackend(project, json_concurrency=json_concurrency)
+        return NativeBackend(
+            project, json_concurrency=json_concurrency, grpc_connections=grpc_connections
+        )
     if client == "ffi":
-        return FfiBackend(project, subchannel_count=1, stream_count=1)
+        return FfiBackend(project, subchannel_count=max(1, grpc_connections), stream_count=1)
     if client == "fake":
         return FakeBackend()
     raise ValueError(f"unknown client: {client!r}")

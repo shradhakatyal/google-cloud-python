@@ -79,6 +79,14 @@ cd benchmarks
 # gives an early result for every cell, so a bad setup shows up quickly.
 ../.venv/bin/python -m ffi_bench.driver --session full-01 --order pass
 
+# Timed mode for the single-process workloads, with 4 gRPC connections per
+# process on both clients. WL1, WL2, WL3 and WL7 run for 45 s after a 15 s
+# warm-up. WL4 keeps its 2,000 reads and gains the warm-up. WL5 and WL6 run
+# for 180 s after a 15 s warm-up.
+../.venv/bin/python -m ffi_bench.driver --session timed-01 --order pass \
+  --runs 5 --short-duration-s 45 --short-warmup-s 15 \
+  --duration-s 180 --warmup-s 15 --grpc-connections 4
+
 # Continue a session after an interruption.
 ../.venv/bin/python -m ffi_bench.driver --session full-01 --resume
 
@@ -96,6 +104,12 @@ over environment variables. `--help` lists all of them.
 - **Throughput.** Bytes divided by measured time. For WL1 to WL4 and WL7 the
   measured time is the sum of the timed sections. For WL5 and WL6 it is the
   window length.
+- **Count mode and timed mode.** By default WL1 to WL4 and WL7 run a fixed
+  number of operations. With `--short-duration-s`, WL1, WL2, WL3 and WL7 repeat
+  their operation for that many seconds, after `--short-warmup-s` seconds of
+  unmeasured operations. Only operations that start after the warm-up and
+  finish before the end are counted. WL4 always runs `--random-count` reads;
+  `--short-warmup-s` adds unmeasured reads at other offsets before them.
 - **Scale runs.** WL5 and WL6 start 48 worker processes with one coroutine
   each. Only operations that start after the warm-up and finish before the end
   are counted.
@@ -118,16 +132,49 @@ Parity is by construction, then checked by measurement.
 
 | Client | Path | Setting |
 | --- | --- | --- |
-| Native | gRPC | One `AsyncGrpcClient` per process, which is one `grpc.aio` channel |
-| FFI | gRPC | `subchannel_count=1` and `stream_count=1` per process |
-| Native | JSON | `HTTPAdapter(pool_maxsize=N)`, where N is the in-flight request count |
+| Native | gRPC | N `AsyncGrpcClient` objects per process. Each is one `grpc.aio` channel. |
+| FFI | gRPC | `subchannel_count=N` and `stream_count=1` per process |
+| Native | JSON | `HTTPAdapter(pool_maxsize=M)`, where M is the in-flight request count |
 | FFI | JSON | The Rust SDK manages its pool. There is no knob. |
 
-A scale run with 48 processes therefore requests 48 connections on both sides.
+N is `--grpc-connections` (default 1). A scale run with 48 processes requests
+48 x N connections on both sides: 48 by default, 192 with N = 4.
+
+The native SDK has no channel pool, so the harness holds N clients and uses
+them in turn. To load every connection on both clients in the same way, a read
+workload opens N readers (one `BidiReadObject` stream each) and rotates its
+reads over them.
+
+A reader is a long-lived stream, and the client decides which connection
+carries it. The native adapter gives each new stream the next client. The Rust
+SDK balances over its subchannels with `tower` power-of-two-choices, and every
+subchannel reports the same load, so it places a new stream at random. N opens
+would then often leave a connection without a reader. The setup therefore reads
+256 KiB on each new reader and looks at the socket byte counters to see which
+connection carried it. A reader that shares a connection with an earlier one is
+closed and the open is repeated, until every connection has exactly one reader.
+Both clients run the same steps, outside the measured window. The record keeps
+`reader_opens_max` and `readers_placed_min`.
+
+Opens (WL1) and writes (WL6) start one stream per operation. Over a run they
+use every connection on both clients: in strict rotation on the native client,
+at random on the FFI client.
+
+`--grpc-connections` applies to the gRPC data cells only. JSON cells and the
+list calls (WL7) keep one connection per process on both clients, because the
+FFI binding has no setting to open more for them.
 
 A probe in the driver samples each worker's established TCP sockets to port 443
 every 0.25 seconds. The record stores the requested count, the observed maximum,
 and `parity_ok`.
+
+The probe also reads the kernel byte counters of every connection with `ss`,
+about every 2 seconds. `active_total` is the number of connections that carried
+workload data: at least 64 KiB, and at least 5% of the busiest connection in
+the same process. `all_active` is true when it equals the requested count. An
+open but idle connection therefore shows up as a difference between
+`observed_max_total` and `active_total`. Both fields are empty when `ss` is not
+installed.
 
 WL3 JSON is the known exception. The native client needs one HTTP/1.1
 connection per concurrent range. The FFI client may multiplex them. The record
@@ -171,7 +218,8 @@ Main fields of a run record:
 | `latency_ms` | `count`, `min`, `mean`, `p50`, `p90`, `p99`, `max` |
 | `throughput_mb_s`, `ops_per_s` | Throughput |
 | `cpu_s`, `cpu_pct_of_host`, `peak_rss_bytes` | Summed over the worker processes |
-| `connections` | `requested_total`, `observed_max_total`, `parity_ok` |
+| `connections` | `requested_total`, `observed_max_total`, `parity_ok`, `active_total`, `all_active` |
+| `timed`, `window_s` | Whether the run used a time window, and the measured window length |
 | `cloudpath` | `remote_ips`, `directpath_ips`, `ok` |
 | `tokio_threads_per_process`, `backend.effective` | FFI runtime settings actually in effect |
 | `versions`, `harness_git_sha` | Library versions and harness commit |
@@ -194,7 +242,7 @@ configured prefix.
 ```
 
 The tests need no network. A `fake` client drives the full driver path,
-including the 2-process duration mode.
+including the 2-process duration mode and the timed single-process mode.
 
 ## Known Limits
 
