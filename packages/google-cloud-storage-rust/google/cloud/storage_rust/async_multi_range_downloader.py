@@ -113,10 +113,14 @@ class AsyncMultiRangeDownloader:
                 self.generation = self._rust_mrd.generation
                 self.persisted_size = self._rust_mrd.persisted_size
             else:
-                gen_out, size_out = await self._rust_mrd.open(
-                    endpoint=self.client.endpoint,
-                    subchannel_count=self.client.subchannel_count,
-                )
+                open_kwargs: dict = {
+                    "endpoint": self.client.endpoint,
+                    "subchannel_count": self.client.subchannel_count,
+                }
+                stream_count = getattr(self.client, "stream_count", None)
+                if stream_count is not None:
+                    open_kwargs["stream_count"] = stream_count
+                gen_out, size_out = await self._rust_mrd.open(**open_kwargs)
                 self._rust_mrd._set_open_metadata(gen_out, size_out)
                 self.generation = gen_out
                 self.persisted_size = size_out

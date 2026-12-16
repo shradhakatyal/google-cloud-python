@@ -14,7 +14,7 @@
 //! 3. **ListObjects (`list_objects_async`)**: Wraps `StorageControl::list_objects`
 //!    pagination in Rust, returning lightweight Python metadata dictionaries.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures_util::future::try_join_all;
@@ -22,7 +22,7 @@ use google_cloud_gax::paginator::Paginator as _;
 #[cfg(google_cloud_unstable_storage_bidi)]
 use google_cloud_storage::appendable_object_writer::AppendableObjectWriter;
 use google_cloud_storage::client::{Storage, StorageControl};
-use google_cloud_storage::model::Object;
+use google_cloud_storage::model::{Bucket, Object};
 use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::object_descriptor::ObjectDescriptor;
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
@@ -36,13 +36,27 @@ const DEFAULT_WORKER_THREADS: usize = 4;
 /// Maximum single-range preallocation size (256 MiB) for zero-copy `PyBytes` buffers.
 const MAX_PREALLOC_BYTES: usize = 256 * 1024 * 1024;
 
-/// Shared, lazily-initialized Rust SDK clients (fork-safe: only created on first I/O).
-struct SharedClients {
-    storage: Storage,
-    control: StorageControl,
+/// Configuration the process-wide `Storage` client was actually built with.
+///
+/// The clients are created once per process. The first call wins, so later
+/// calls with a different endpoint or subchannel count are ignored. Callers
+/// that need a specific configuration (for example benchmarks that must log
+/// the connection count) read this back through `client_config()`.
+#[derive(Clone, Debug, Default)]
+struct StorageConfig {
+    endpoint: Option<String>,
+    subchannels: Option<usize>,
 }
 
-static CLIENTS: OnceCell<SharedClients> = OnceCell::const_new();
+/// Lazily-initialized data-plane client (fork-safe: only created on first I/O).
+static STORAGE: OnceCell<Storage> = OnceCell::const_new();
+/// Lazily-initialized control-plane client. Kept separate from `STORAGE` so a
+/// data-plane process never opens a control-plane channel, and vice versa.
+static CONTROL: OnceCell<StorageControl> = OnceCell::const_new();
+static STORAGE_CONFIG: OnceLock<StorageConfig> = OnceLock::new();
+static CONTROL_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
+/// Tokio worker thread count requested when the runtime was initialized.
+static RUNTIME_WORKER_THREADS: OnceLock<usize> = OnceLock::new();
 
 fn worker_threads() -> usize {
     std::env::var("GCS_RUST_WORKER_THREADS")
@@ -52,35 +66,67 @@ fn worker_threads() -> usize {
         .unwrap_or(DEFAULT_WORKER_THREADS)
 }
 
-async fn get_clients(endpoint: Option<String>, subchannels: Option<usize>) -> PyResult<&'static SharedClients> {
-    CLIENTS
+async fn get_storage(
+    endpoint: Option<String>,
+    subchannels: Option<usize>,
+) -> PyResult<&'static Storage> {
+    STORAGE
         .get_or_try_init(|| async move {
-            let mut storage_builder = Storage::builder();
-            let mut control_builder = StorageControl::builder();
-            if let Some(ep) = endpoint {
-                storage_builder = storage_builder.with_endpoint(ep.clone());
-                control_builder = control_builder.with_endpoint(ep);
+            let mut builder = Storage::builder();
+            if let Some(ep) = &endpoint {
+                builder = builder.with_endpoint(ep.clone());
             }
             if let Some(sc) = subchannels {
-                storage_builder = storage_builder.with_grpc_subchannel_count(sc);
+                builder = builder.with_grpc_subchannel_count(sc);
             }
-            let (storage, control) = tokio::try_join!(
-                async {
-                    storage_builder
-                        .build()
-                        .await
-                        .map_err(|e| PyRuntimeError::new_err(format!("Storage init failed: {e}")))
-                },
-                async {
-                    control_builder
-                        .build()
-                        .await
-                        .map_err(|e| PyRuntimeError::new_err(format!("StorageControl init failed: {e}")))
-                }
-            )?;
-            Ok(SharedClients { storage, control })
+            let storage = builder
+                .build()
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("Storage init failed: {e}")))?;
+            let _ = STORAGE_CONFIG.set(StorageConfig {
+                endpoint,
+                subchannels,
+            });
+            Ok(storage)
         })
         .await
+}
+
+async fn get_control(endpoint: Option<String>) -> PyResult<&'static StorageControl> {
+    CONTROL
+        .get_or_try_init(|| async move {
+            let mut builder = StorageControl::builder();
+            if let Some(ep) = &endpoint {
+                builder = builder.with_endpoint(ep.clone());
+            }
+            let control = builder.build().await.map_err(|e| {
+                PyRuntimeError::new_err(format!("StorageControl init failed: {e}"))
+            })?;
+            let _ = CONTROL_ENDPOINT.set(endpoint);
+            Ok(control)
+        })
+        .await
+}
+
+fn project_resource(project: &str) -> String {
+    if project.starts_with("projects/") {
+        project.to_owned()
+    } else {
+        format!("projects/{project}")
+    }
+}
+
+fn bucket_to_pydict<'py>(py: Python<'py>, bucket: &Bucket) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("name", &bucket.name)?;
+    dict.set_item("bucket_id", &bucket.bucket_id)?;
+    dict.set_item("project", &bucket.project)?;
+    dict.set_item("location", &bucket.location)?;
+    dict.set_item("location_type", &bucket.location_type)?;
+    dict.set_item("storage_class", &bucket.storage_class)?;
+    dict.set_item("metageneration", bucket.metageneration)?;
+    dict.set_item("etag", &bucket.etag)?;
+    Ok(dict)
 }
 
 fn bucket_resource(bucket: &str) -> String {
@@ -211,12 +257,22 @@ impl RustMultiRangeDownloader {
     }
 
     /// Open one or more `BidiReadObject` streams via `Storage::open_object`.
-    #[pyo3(signature = (endpoint=None, subchannel_count=None))]
+    ///
+    /// Two modes, selected by `stream_count`:
+    ///
+    /// * `stream_count=None` (original POC behaviour): `subchannel_count` is the
+    ///   number of streams to open, and the client is built with at least 8
+    ///   gRPC subchannels.
+    /// * `stream_count=Some(n)`: open exactly `n` streams and pass
+    ///   `subchannel_count` to the client unchanged (`None` keeps the SDK
+    ///   default). Use this mode when the connection count must be exact.
+    #[pyo3(signature = (endpoint=None, subchannel_count=None, stream_count=None))]
     fn open<'py>(
         &mut self,
         py: Python<'py>,
         endpoint: Option<String>,
         subchannel_count: Option<usize>,
+        stream_count: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if self.is_open {
             return Err(PyValueError::new_err(
@@ -227,13 +283,19 @@ impl RustMultiRangeDownloader {
         let object = self.object_name.clone();
         let generation = self.generation;
         let state_arc = Arc::clone(&self.state);
-        let stream_count = subchannel_count.unwrap_or(1).max(1);
+        let (stream_count, subchannels) = match stream_count {
+            Some(n) => (n.max(1), subchannel_count),
+            None => {
+                let streams = subchannel_count.unwrap_or(1).max(1);
+                (streams, Some(streams.max(8)))
+            }
+        };
 
         self.is_open = true;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let clients = get_clients(endpoint, Some(stream_count.max(8))).await?;
+            let client = get_storage(endpoint, subchannels).await?;
             let open_futs = (0..stream_count).map(|_| {
-                let storage = clients.storage.clone();
+                let storage = client.clone();
                 let b = bucket.clone();
                 let o = object.clone();
                 async move {
@@ -600,10 +662,9 @@ impl RustAppendableObjectWriter {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             #[cfg(google_cloud_unstable_storage_bidi)]
             {
-                let clients = get_clients(endpoint, subchannel_count).await?;
+                let storage = get_storage(endpoint, subchannel_count).await?;
                 let writer = match generation {
-                    Some(0) => clients
-                        .storage
+                    Some(0) => storage
                         .open_appendable_object(bucket_resource(&bucket), &object)
                         .set_if_generation_match(0)
                         .send()
@@ -613,8 +674,7 @@ impl RustAppendableObjectWriter {
                                 "BidiWriteObject open (if_generation_match=0) failed for {bucket}/{object}: {e}"
                             ))
                         })?,
-                    Some(gen_num) => clients
-                        .storage
+                    Some(gen_num) => storage
                         .reopen_appendable_object(bucket_resource(&bucket), &object, gen_num)
                         .send()
                         .await
@@ -623,8 +683,7 @@ impl RustAppendableObjectWriter {
                                 "BidiWriteObject reopen(gen={gen_num}) failed for {bucket}/{object}: {e}"
                             ))
                         })?,
-                    None => clients
-                        .storage
+                    None => storage
                         .open_appendable_object(bucket_resource(&bucket), &object)
                         .send()
                         .await
@@ -914,9 +973,11 @@ fn list_objects_async<'py>(
             });
         }
 
-        let clients = get_clients(endpoint, subchannel_count).await?;
-        let mut builder = clients
-            .control
+        // `subchannel_count` only applies to the data-plane `Storage` client.
+        // It is accepted here for call-site compatibility and ignored.
+        let _ = subchannel_count;
+        let control = get_control(endpoint).await?;
+        let mut builder = control
             .list_objects()
             .set_parent(bucket_resource(&bucket_name))
             .set_prefix(&prefix_owned)
@@ -962,16 +1023,127 @@ fn list_objects_async<'py>(
     })
 }
 
+/// List buckets in a project using `StorageControl::list_buckets` over gRPC.
+///
+/// `max_results` caps the number of buckets returned and is also used as the
+/// page size (up to 1000). When `simulated_count` is provided, synthetic bucket
+/// metadata is generated in Rust without any network call.
+#[pyfunction]
+#[pyo3(signature = (
+    project,
+    prefix="",
+    max_results=None,
+    endpoint=None,
+    simulated_count=None
+))]
+fn list_buckets_async<'py>(
+    py: Python<'py>,
+    project: String,
+    prefix: &str,
+    max_results: Option<usize>,
+    endpoint: Option<String>,
+    simulated_count: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let prefix_owned = prefix.to_owned();
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let parent = project_resource(&project);
+
+        if let Some(count) = simulated_count {
+            let count = max_results.map_or(count, |limit| count.min(limit));
+            return Python::attach(|py| {
+                let list = PyList::empty(py);
+                for i in 0..count {
+                    let bucket_id = format!("{prefix_owned}bucket-{i:06}");
+                    let dict = PyDict::new(py);
+                    dict.set_item("name", format!("projects/_/buckets/{bucket_id}"))?;
+                    dict.set_item("bucket_id", &bucket_id)?;
+                    dict.set_item("project", &parent)?;
+                    dict.set_item("location", "US-CENTRAL1")?;
+                    dict.set_item("location_type", "region")?;
+                    dict.set_item("storage_class", "STANDARD")?;
+                    dict.set_item("metageneration", 1_i64)?;
+                    dict.set_item("etag", format!("etag-{i:06}"))?;
+                    list.append(dict)?;
+                }
+                Ok(list.unbind())
+            });
+        }
+
+        let control = get_control(endpoint).await?;
+        let mut builder = control.list_buckets().set_parent(&parent);
+        if !prefix_owned.is_empty() {
+            builder = builder.set_prefix(&prefix_owned);
+        }
+        if let Some(limit) = max_results {
+            builder = builder.set_page_size(i32::try_from(limit.min(1000)).unwrap_or(1000));
+        }
+
+        let mut buckets: Vec<Bucket> = Vec::new();
+        let mut pages = builder.by_page();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|e| {
+                PyIOError::new_err(format!("ListBuckets failed for {parent}: {e}"))
+            })?;
+            buckets.extend(page.buckets);
+            if let Some(limit) = max_results {
+                if buckets.len() >= limit {
+                    buckets.truncate(limit);
+                    break;
+                }
+            }
+        }
+
+        Python::attach(|py| {
+            let list = PyList::empty(py);
+            for b in &buckets {
+                list.append(bucket_to_pydict(py, b)?)?;
+            }
+            Ok(list.unbind())
+        })
+    })
+}
+
+/// Report the configuration this process is actually running with.
+///
+/// The Tokio runtime and the SDK clients are process-wide and created once, so
+/// arguments passed after the first call have no effect. Benchmarks call this
+/// after a run to record (and assert) the effective settings.
+#[pyfunction]
+fn client_config<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("worker_threads", RUNTIME_WORKER_THREADS.get().copied())?;
+    dict.set_item("storage_initialized", STORAGE.initialized())?;
+    dict.set_item("control_initialized", CONTROL.initialized())?;
+    let storage_config = STORAGE_CONFIG.get();
+    dict.set_item(
+        "storage_endpoint",
+        storage_config.and_then(|c| c.endpoint.clone()),
+    )?;
+    dict.set_item(
+        "storage_subchannel_count",
+        storage_config.and_then(|c| c.subchannels),
+    )?;
+    dict.set_item(
+        "control_endpoint",
+        CONTROL_ENDPOINT.get().and_then(|e| e.clone()),
+    )?;
+    Ok(dict)
+}
+
 /// Read one or more `(offset, length)` ranges using the stable Rust `Storage::read_object`
 /// HTTP/JSON endpoint (`GET /storage/v1/b/{bucket}/o/{object}?alt=media`).
+///
+/// `subchannel_count` is forwarded to the `Storage` client builder. It sets the
+/// gRPC subchannel count only; the HTTP connection pool is managed by the SDK.
 #[pyfunction]
-#[pyo3(signature = (bucket_name, object_name, ranges, endpoint=None))]
+#[pyo3(signature = (bucket_name, object_name, ranges, endpoint=None, subchannel_count=None))]
 fn json_read_ranges_bytes<'py>(
     py: Python<'py>,
     bucket_name: String,
     object_name: String,
     ranges: Vec<(u64, u64)>,
     endpoint: Option<String>,
+    subchannel_count: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     // Pre-allocate destination `PyBytes` buffers where lengths are known and bounded.
     let mut preallocated: Vec<Option<(Py<PyAny>, BufPtr, usize)>> =
@@ -994,12 +1166,12 @@ fn json_read_ranges_bytes<'py>(
     }
 
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let clients = get_clients(endpoint, None).await?;
+        let client = get_storage(endpoint, subchannel_count).await?;
         let bucket_res = bucket_resource(&bucket_name);
 
         let tasks = ranges.into_iter().zip(preallocated.into_iter()).map(
             |((offset, length), slot)| {
-                let storage = clients.storage.clone();
+                let storage = client.clone();
                 let b_res = bucket_res.clone();
                 let obj = object_name.clone();
                 async move {
@@ -1069,20 +1241,23 @@ fn json_read_ranges_bytes<'py>(
 }
 
 /// Write an object using the stable Rust `Storage::write_object` HTTP/JSON upload endpoint.
+///
+/// `subchannel_count` is forwarded to the `Storage` client builder. It sets the
+/// gRPC subchannel count only; the HTTP connection pool is managed by the SDK.
 #[pyfunction]
-#[pyo3(signature = (bucket_name, object_name, data, endpoint=None))]
+#[pyo3(signature = (bucket_name, object_name, data, endpoint=None, subchannel_count=None))]
 fn json_write_object<'py>(
     py: Python<'py>,
     bucket_name: String,
     object_name: String,
     data: &Bound<'py, PyAny>,
     endpoint: Option<String>,
+    subchannel_count: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let payload = py_any_to_bytes(data)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let clients = get_clients(endpoint, None).await?;
-        let obj = clients
-            .storage
+        let storage = get_storage(endpoint, subchannel_count).await?;
+        let obj = storage
             .write_object(bucket_resource(&bucket_name), &object_name, payload)
             .send_unbuffered()
             .await
@@ -1097,14 +1272,18 @@ fn json_write_object<'py>(
 
 #[pymodule]
 fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let workers = worker_threads();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.worker_threads(worker_threads()).enable_all();
+    builder.worker_threads(workers).enable_all();
     // Ignore error if runtime was already initialized in this process
     let _ = pyo3_async_runtimes::tokio::init(builder);
+    let _ = RUNTIME_WORKER_THREADS.set(workers);
 
     m.add_class::<RustMultiRangeDownloader>()?;
     m.add_class::<RustAppendableObjectWriter>()?;
     m.add_function(wrap_pyfunction!(list_objects_async, m)?)?;
+    m.add_function(wrap_pyfunction!(list_buckets_async, m)?)?;
+    m.add_function(wrap_pyfunction!(client_config, m)?)?;
     m.add_function(wrap_pyfunction!(json_read_ranges_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(json_write_object, m)?)?;
     Ok(())
